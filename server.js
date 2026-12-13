@@ -6,15 +6,16 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 
-const MODEL_DEFAULT = 'gemini-flash-lite-latest';
+const DEFAULT_MODEL = 'gemini-flash-lite-latest';
+const DEFAULT_MAX_TOKENS = 65536;
 const MAX_CONTINUATIONS = 3;
 
 app.get('/', (req, res) => {
   res.send('Proxy Gemini Ultra-Rápido Online!');
 });
 
-// Extrai texto de mensagens recebidas do formato OpenAI.
-function getMessageText(content) {
+// Converte o conteúdo recebido do Janitor em texto.
+function getText(content) {
   if (typeof content === 'string') return content;
 
   if (Array.isArray(content)) {
@@ -27,19 +28,23 @@ function getMessageText(content) {
   return '';
 }
 
-// Converte o histórico OpenAI para o formato Gemini.
+// Constrói o histórico no formato exigido pelo Gemini.
 function buildContents(messages) {
   const contents = [];
 
   for (const message of messages) {
-    if (message.role === 'system' || message.role === 'developer') {
+    if (
+      message.role === 'system' ||
+      message.role === 'developer'
+    ) {
       continue;
     }
 
-    const role = message.role === 'assistant' ? 'model' : 'user';
-    const text = getMessageText(message.content);
-
+    const text = getText(message.content);
     if (!text) continue;
+
+    const role =
+      message.role === 'assistant' ? 'model' : 'user';
 
     const last = contents[contents.length - 1];
 
@@ -53,10 +58,24 @@ function buildContents(messages) {
     }
   }
 
+  // A API Gemini não aceita histórico terminado em model.
+  // Adiciona uma instrução de continuação para iniciar uma nova geração.
+  if (
+    contents.length > 0 &&
+    contents[contents.length - 1].role === 'model'
+  ) {
+    contents.push({
+      role: 'user',
+      parts: [{
+        text: 'Continue a conversa naturalmente, considerando todo o contexto anterior.'
+      }]
+    });
+  }
+
   return contents;
 }
 
-// Lê corretamente os eventos SSE enviados pelo Gemini.
+// Lê os eventos do streaming sem perder blocos recebidos.
 async function* readSSE(stream) {
   const reader = stream.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -86,7 +105,7 @@ async function* readSSE(stream) {
         try {
           yield JSON.parse(data);
         } catch (error) {
-          console.error('Erro ao interpretar evento SSE:', error.message);
+          console.error('Erro ao interpretar SSE:', error.message);
         }
       }
     }
@@ -113,31 +132,32 @@ async function* readSSE(stream) {
   }
 }
 
-// Envia um trecho no formato compatível com Chat Completions.
+// Envia os pedaços de texto imediatamente ao Janitor.
 function sendChunk(res, text, finishReason = null) {
-  res.write(
-    `data: ${JSON.stringify({
-      choices: [{
-        index: 0,
-        delta: text ? { content: text } : {},
-        finish_reason: finishReason
-      }]
-    })}\n\n`
-  );
+  const chunk = {
+    choices: [{
+      index: 0,
+      delta: text ? { content: text } : {},
+      finish_reason: finishReason
+    }]
+  };
+
+  res.write(`data: ${JSON.stringify(chunk)}\n\n`);
 }
 
-// Faz uma chamada ao Gemini e devolve os trechos recebidos.
-async function generateGemini({
-  contents,
-  systemInstruction,
-  generationConfig,
-  safetySettings,
-  apiKey,
-  model,
-  stream,
-  signal,
-  onText
-}) {
+// Realiza uma geração no Gemini.
+async function generateGemini(options) {
+  const {
+    contents,
+    systemInstruction,
+    generationConfig,
+    apiKey,
+    model,
+    stream,
+    signal,
+    onText
+  } = options;
+
   const endpoint = stream
     ? 'streamGenerateContent?alt=sse'
     : 'generateContent';
@@ -148,7 +168,24 @@ async function generateGemini({
   const payload = {
     contents,
     generationConfig,
-    safetySettings
+    safetySettings: [
+      {
+        category: 'HARM_CATEGORY_HARASSMENT',
+        threshold: 'BLOCK_NONE'
+      },
+      {
+        category: 'HARM_CATEGORY_HATE_SPEECH',
+        threshold: 'BLOCK_NONE'
+      },
+      {
+        category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT',
+        threshold: 'BLOCK_NONE'
+      },
+      {
+        category: 'HARM_CATEGORY_DANGEROUS_CONTENT',
+        threshold: 'BLOCK_NONE'
+      }
+    ]
   };
 
   if (systemInstruction) {
@@ -178,7 +215,7 @@ async function generateGemini({
   let finishReason = null;
   let usageMetadata = null;
 
-  async function processData(data) {
+  function processData(data) {
     const candidate = data.candidates?.[0];
 
     if (candidate) {
@@ -210,11 +247,11 @@ async function generateGemini({
 
   if (stream) {
     for await (const data of readSSE(response.body)) {
-      await processData(data);
+      processData(data);
     }
   } else {
     const data = await response.json();
-    await processData(data);
+    processData(data);
   }
 
   return {
@@ -224,11 +261,19 @@ async function generateGemini({
   };
 }
 
+// Converte o motivo de encerramento para o formato OpenAI.
+function mapFinishReason(reason) {
+  if (reason === 'MAX_TOKENS') return 'length';
+  if (reason === 'SAFETY') return 'content_filter';
+  return 'stop';
+}
+
 app.post(
   ['/v1/chat/completions', '/chat/completions'],
   async (req, res) => {
     const controller = new AbortController();
 
+    // Só cancela o Gemini quando o cliente realmente desconectar.
     res.on('close', () => {
       if (!res.writableEnded) {
         controller.abort();
@@ -236,11 +281,11 @@ app.post(
     });
 
     try {
-      const messages = req.body.messages || [];
+      const messages = req.body.messages;
 
       if (!Array.isArray(messages) || messages.length === 0) {
         return res.status(400).json({
-          error: 'O campo messages está vazio ou inválido.'
+          error: 'Mensagens ausentes ou inválidas.'
         });
       }
 
@@ -256,58 +301,46 @@ app.post(
         });
       }
 
-      const model = req.body.model || MODEL_DEFAULT;
+      const model = req.body.model || DEFAULT_MODEL;
       const isStream = req.body.stream === true;
 
       const contents = buildContents(messages);
 
       if (contents.length === 0) {
         return res.status(400).json({
-          error: 'Não foi encontrada nenhuma mensagem válida.'
+          error: 'Nenhuma mensagem válida encontrada.'
         });
       }
 
-      const systemMessages = messages
-        .filter(m => m.role === 'system' || m.role === 'developer')
-        .map(m => getMessageText(m.content))
-        .filter(Boolean);
-
-      const systemInstruction = systemMessages.join('\n\n');
+      const systemInstruction = messages
+        .filter(m =>
+          m.role === 'system' || m.role === 'developer'
+        )
+        .map(m => getText(m.content))
+        .filter(Boolean)
+        .join('\n\n');
 
       const requestedTokens = Number(req.body.max_tokens);
 
       const maxOutputTokens =
         Number.isInteger(requestedTokens) && requestedTokens > 0
-          ? Math.min(requestedTokens, 65536)
-          : 65536;
+          ? Math.min(requestedTokens, DEFAULT_MAX_TOKENS)
+          : DEFAULT_MAX_TOKENS;
 
       const generationConfig = {
         temperature: req.body.temperature ?? 0.8,
         maxOutputTokens
       };
 
-      const safetySettings = [
-        {
-          category: 'HARM_CATEGORY_HARASSMENT',
-          threshold: 'BLOCK_NONE'
-        },
-        {
-          category: 'HARM_CATEGORY_HATE_SPEECH',
-          threshold: 'BLOCK_NONE'
-        },
-        {
-          category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT',
-          threshold: 'BLOCK_NONE'
-        },
-        {
-          category: 'HARM_CATEGORY_DANGEROUS_CONTENT',
-          threshold: 'BLOCK_NONE'
-        }
-      ];
-
       if (isStream) {
-        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader(
+          'Content-Type',
+          'text/event-stream; charset=utf-8'
+        );
+        res.setHeader(
+          'Cache-Control',
+          'no-cache, no-transform'
+        );
         res.setHeader('Connection', 'keep-alive');
         res.setHeader('X-Accel-Buffering', 'no');
 
@@ -318,6 +351,7 @@ app.post(
       let finalReason = null;
       let totalUsage = null;
 
+      // Geração inicial + até 3 continuações.
       for (
         let attempt = 0;
         attempt <= MAX_CONTINUATIONS;
@@ -327,12 +361,10 @@ app.post(
           contents,
           systemInstruction,
           generationConfig,
-          safetySettings,
           apiKey,
           model,
           stream: isStream,
           signal: controller.signal,
-
           onText: isStream
             ? text => sendChunk(res, text)
             : null
@@ -342,17 +374,22 @@ app.post(
         finalReason = result.finishReason;
         totalUsage = result.usageMetadata || totalUsage;
 
-        // Só continua quando o Gemini informa MAX_TOKENS.
+        console.log(
+          `Gemini: tentativa ${attempt + 1}, ` +
+          `motivo: ${finalReason || 'não informado'}, ` +
+          `caracteres: ${result.text.length}`
+        );
+
+        // Só continua quando o limite de tokens foi atingido.
         if (finalReason !== 'MAX_TOKENS') {
           break;
         }
 
-        // Não tenta continuar se não recebeu texto.
         if (!result.text) {
           break;
         }
 
-        // Prepara o contexto para continuar a resposta anterior.
+        // Preserva a resposta anterior e pede apenas a continuação.
         contents.push({
           role: 'model',
           parts: [{ text: result.text }]
@@ -363,34 +400,26 @@ app.post(
           parts: [{
             text:
               'Continue exatamente de onde sua resposta anterior parou. ' +
-              'Não repita o conteúdo já escrito, não faça resumo e não reinicie a cena. ' +
-              'Continue naturalmente, preservando o contexto, os personagens e o estilo.'
+              'Não repita o conteúdo anterior, não resuma e não reinicie a cena. ' +
+              'Preserve o contexto, os personagens e o estilo da conversa.'
           }]
         });
       }
 
       if (isStream) {
-        const openAIReason =
-          finalReason === 'MAX_TOKENS' ? 'length' :
-          finalReason === 'SAFETY' ? 'content_filter' :
-          'stop';
-
-        sendChunk(res, '', openAIReason);
+        sendChunk(res, '', mapFinishReason(finalReason));
         res.write('data: [DONE]\n\n');
         return res.end();
       }
 
-      res.json({
+      return res.json({
         choices: [{
           index: 0,
           message: {
             role: 'assistant',
             content: finalText
           },
-          finish_reason:
-            finalReason === 'MAX_TOKENS' ? 'length' :
-            finalReason === 'SAFETY' ? 'content_filter' :
-            'stop'
+          finish_reason: mapFinishReason(finalReason)
         }],
         usage: totalUsage
       });
@@ -406,9 +435,7 @@ app.post(
         if (!res.writableEnded) {
           res.write(
             `data: ${JSON.stringify({
-              error: {
-                message: error.message
-              }
+              error: { message: error.message }
             })}\n\n`
           );
 
@@ -418,7 +445,7 @@ app.post(
         return;
       }
 
-      res.status(500).json({
+      return res.status(500).json({
         error: error.message
       });
     }
@@ -428,5 +455,7 @@ app.post(
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-  console.log(`Proxy Gemini Ultra-Rápido Online na porta ${PORT}`);
+  console.log(
+    `Proxy Gemini Ultra-Rápido Online na porta ${PORT}`
+  );
 });
