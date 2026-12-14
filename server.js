@@ -14,6 +14,49 @@ app.get('/', (req, res) => {
   res.send('Proxy Gemini Ultra-Rápido Online!');
 });
 
+// Diagnóstico temporário: procura campos relacionados a Thinking.
+// Não registra mensagens, prompts ou chaves de API.
+function findThinkingFields(obj, prefix = '', depth = 0, result = {}) {
+  if (!obj || typeof obj !== 'object' || depth > 5) {
+    return result;
+  }
+
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === 'messages') continue;
+
+    const path = prefix ? `${prefix}.${key}` : key;
+
+    if (/think|reason/i.test(key)) {
+      if (typeof value === 'string') {
+        const normalized = value.toUpperCase();
+
+        result[path] = [
+          'OFF',
+          'MINIMAL',
+          'LOW',
+          'MEDIUM',
+          'HIGH',
+          'MAX',
+          'XHIGH',
+          'NONE'
+        ].includes(normalized)
+          ? normalized
+          : '[texto omitido]';
+      } else if (typeof value === 'number' || typeof value === 'boolean') {
+        result[path] = value;
+      } else {
+        result[path] = '[objeto]';
+      }
+    }
+
+    if (value && typeof value === 'object') {
+      findThinkingFields(value, path, depth + 1, result);
+    }
+  }
+
+  return result;
+}
+
 // Converte o conteúdo recebido do Janitor em texto.
 function getText(content) {
   if (typeof content === 'string') return content;
@@ -59,7 +102,6 @@ function buildContents(messages) {
   }
 
   // A API Gemini não aceita histórico terminado em model.
-  // Adiciona uma instrução de continuação para iniciar uma nova geração.
   if (
     contents.length > 0 &&
     contents[contents.length - 1].role === 'model'
@@ -303,6 +345,19 @@ app.post(
 
       const model = req.body.model || DEFAULT_MODEL;
       const isStream = req.body.stream === true;
+
+      // DIAGNÓSTICO TEMPORÁRIO
+      console.log(
+        '[Janitor] Campos recebidos:',
+        Object.keys(req.body).filter(
+          key => key !== 'messages'
+        )
+      );
+
+      console.log(
+        '[Janitor] Configuração Thinking:',
+        JSON.stringify(findThinkingFields(req.body))
+      );
 
       const contents = buildContents(messages);
 
