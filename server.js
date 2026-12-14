@@ -14,50 +14,6 @@ app.get('/', (req, res) => {
   res.send('Proxy Gemini Ultra-Rápido Online!');
 });
 
-// Diagnóstico temporário: procura campos relacionados a Thinking.
-// Não registra mensagens, prompts ou chaves de API.
-function findThinkingFields(obj, prefix = '', depth = 0, result = {}) {
-  if (!obj || typeof obj !== 'object' || depth > 5) {
-    return result;
-  }
-
-  for (const [key, value] of Object.entries(obj)) {
-    if (key === 'messages') continue;
-
-    const path = prefix ? `${prefix}.${key}` : key;
-
-    if (/think|reason/i.test(key)) {
-      if (typeof value === 'string') {
-        const normalized = value.toUpperCase();
-
-        result[path] = [
-          'OFF',
-          'MINIMAL',
-          'LOW',
-          'MEDIUM',
-          'HIGH',
-          'MAX',
-          'XHIGH',
-          'NONE'
-        ].includes(normalized)
-          ? normalized
-          : '[texto omitido]';
-      } else if (typeof value === 'number' || typeof value === 'boolean') {
-        result[path] = value;
-      } else {
-        result[path] = '[objeto]';
-      }
-    }
-
-    if (value && typeof value === 'object') {
-      findThinkingFields(value, path, depth + 1, result);
-    }
-  }
-
-  return result;
-}
-
-// Converte o conteúdo recebido do Janitor em texto.
 function getText(content) {
   if (typeof content === 'string') return content;
 
@@ -71,7 +27,6 @@ function getText(content) {
   return '';
 }
 
-// Constrói o histórico no formato exigido pelo Gemini.
 function buildContents(messages) {
   const contents = [];
 
@@ -101,7 +56,6 @@ function buildContents(messages) {
     }
   }
 
-  // A API Gemini não aceita histórico terminado em model.
   if (
     contents.length > 0 &&
     contents[contents.length - 1].role === 'model'
@@ -117,7 +71,6 @@ function buildContents(messages) {
   return contents;
 }
 
-// Lê os eventos do streaming sem perder blocos recebidos.
 async function* readSSE(stream) {
   const reader = stream.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -174,7 +127,6 @@ async function* readSSE(stream) {
   }
 }
 
-// Envia os pedaços de texto imediatamente ao Janitor.
 function sendChunk(res, text, finishReason = null) {
   const chunk = {
     choices: [{
@@ -187,7 +139,6 @@ function sendChunk(res, text, finishReason = null) {
   res.write(`data: ${JSON.stringify(chunk)}\n\n`);
 }
 
-// Realiza uma geração no Gemini.
 async function generateGemini(options) {
   const {
     contents,
@@ -303,7 +254,6 @@ async function generateGemini(options) {
   };
 }
 
-// Converte o motivo de encerramento para o formato OpenAI.
 function mapFinishReason(reason) {
   if (reason === 'MAX_TOKENS') return 'length';
   if (reason === 'SAFETY') return 'content_filter';
@@ -315,7 +265,6 @@ app.post(
   async (req, res) => {
     const controller = new AbortController();
 
-    // Só cancela o Gemini quando o cliente realmente desconectar.
     res.on('close', () => {
       if (!res.writableEnded) {
         controller.abort();
@@ -346,19 +295,6 @@ app.post(
       const model = req.body.model || DEFAULT_MODEL;
       const isStream = req.body.stream === true;
 
-      // DIAGNÓSTICO TEMPORÁRIO
-      console.log(
-        '[Janitor] Campos recebidos:',
-        Object.keys(req.body).filter(
-          key => key !== 'messages'
-        )
-      );
-
-      console.log(
-        '[Janitor] Configuração Thinking:',
-        JSON.stringify(findThinkingFields(req.body))
-      );
-
       const contents = buildContents(messages);
 
       if (contents.length === 0) {
@@ -387,6 +323,26 @@ app.post(
         maxOutputTokens
       };
 
+      // Flash: LOW.
+      // Flash-Lite: HIGH (nível máximo suportado).
+      const normalizedModel = model.toLowerCase();
+
+      if (normalizedModel.includes('flash-lite')) {
+        generationConfig.thinkingConfig = {
+          thinkingLevel: 'HIGH'
+        };
+      } else if (normalizedModel.includes('flash')) {
+        generationConfig.thinkingConfig = {
+          thinkingLevel: 'LOW'
+        };
+      }
+
+      console.log(
+        `Modelo: ${model} | Thinking: ${
+          generationConfig.thinkingConfig?.thinkingLevel || 'padrão'
+        }`
+      );
+
       if (isStream) {
         res.setHeader(
           'Content-Type',
@@ -406,7 +362,6 @@ app.post(
       let finalReason = null;
       let totalUsage = null;
 
-      // Geração inicial + até 3 continuações.
       for (
         let attempt = 0;
         attempt <= MAX_CONTINUATIONS;
@@ -435,7 +390,6 @@ app.post(
           `caracteres: ${result.text.length}`
         );
 
-        // Só continua quando o limite de tokens foi atingido.
         if (finalReason !== 'MAX_TOKENS') {
           break;
         }
@@ -444,7 +398,6 @@ app.post(
           break;
         }
 
-        // Preserva a resposta anterior e pede apenas a continuação.
         contents.push({
           role: 'model',
           parts: [{ text: result.text }]
