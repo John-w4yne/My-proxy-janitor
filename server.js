@@ -378,6 +378,26 @@ app.post(
         .filter(Boolean)
         .join('\n\n');
 
+      // Diagnóstico do tamanho do prompt.
+      const systemChars = systemInstruction.length;
+
+      const conversationChars = contents.reduce(
+        (total, item) =>
+          total + item.parts.reduce(
+            (sum, part) => sum + (part.text?.length || 0),
+            0
+          ),
+        0
+      );
+
+      console.log(
+        `${prefix} Diagnóstico do prompt: ` +
+        `mensagens=${messages.length} | ` +
+        `instruções=${systemChars} caracteres | ` +
+        `histórico=${conversationChars} caracteres | ` +
+        `total=${systemChars + conversationChars} caracteres`
+      );
+
       const requestedTokens = Number(req.body.max_tokens);
 
       const maxOutputTokens =
@@ -393,7 +413,7 @@ app.post(
       const normalizedModel = model.toLowerCase();
 
       // Flash-Lite: mantém HIGH.
-      // Flash: não envia thinkingConfig; usa o padrão dinâmico do modelo.
+      // Flash: thinking automático, sem enviar thinkingConfig.
       if (normalizedModel.includes('flash-lite')) {
         generationConfig.thinkingConfig = {
           thinkingLevel: 'HIGH'
