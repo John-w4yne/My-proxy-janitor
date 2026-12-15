@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const { performance } = require('node:perf_hooks');
 
 const app = express();
 
@@ -9,6 +10,8 @@ app.use(express.json({ limit: '50mb' }));
 const DEFAULT_MODEL = 'gemini-flash-lite-latest';
 const DEFAULT_MAX_TOKENS = 65536;
 const MAX_CONTINUATIONS = 3;
+
+let requestCounter = 0;
 
 app.get('/', (req, res) => {
   res.send('Proxy Gemini Ultra-Rápido Online!');
@@ -71,17 +74,23 @@ function buildContents(messages) {
   return contents;
 }
 
-async function* readSSE(stream) {
+async function* readSSE(stream, onFirstByte) {
   const reader = stream.getReader();
   const decoder = new TextDecoder('utf-8');
 
   let buffer = '';
+  let firstByteLogged = false;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
 
       if (done) break;
+
+      if (!firstByteLogged) {
+        firstByteLogged = true;
+        if (onFirstByte) onFirstByte();
+      }
 
       buffer += decoder.decode(value, { stream: true });
 
@@ -148,7 +157,9 @@ async function generateGemini(options) {
     model,
     stream,
     signal,
-    onText
+    onText,
+    trace,
+    attempt
   } = options;
 
   const endpoint = stream
@@ -187,6 +198,14 @@ async function generateGemini(options) {
     };
   }
 
+  const prefix = `[REQ ${trace.id} | tentativa ${attempt}]`;
+  const fetchStart = performance.now();
+
+  console.log(
+    `${prefix} T2 - Iniciando chamada ao Gemini. ` +
+    `Tempo desde chegada: ${Math.round(fetchStart - trace.start)} ms`
+  );
+
   const response = await fetch(url, {
     method: 'POST',
     headers: {
@@ -196,6 +215,15 @@ async function generateGemini(options) {
     body: JSON.stringify(payload),
     signal
   });
+
+  const headersTime = performance.now();
+
+  console.log(
+    `${prefix} T3 - Cabeçalhos recebidos do Gemini. ` +
+    `Espera da chamada: ${Math.round(headersTime - fetchStart)} ms | ` +
+    `Total: ${Math.round(headersTime - trace.start)} ms | ` +
+    `HTTP ${response.status}`
+  );
 
   if (!response.ok) {
     const errorText = await response.text();
@@ -207,6 +235,7 @@ async function generateGemini(options) {
   let fullText = '';
   let finishReason = null;
   let usageMetadata = null;
+  let firstTextLogged = false;
 
   function processData(data) {
     const candidate = data.candidates?.[0];
@@ -217,6 +246,18 @@ async function generateGemini(options) {
       for (const part of parts) {
         if (typeof part.text === 'string' && part.text.length > 0) {
           fullText += part.text;
+
+          if (!firstTextLogged) {
+            firstTextLogged = true;
+
+            const now = performance.now();
+
+            console.log(
+              `${prefix} T4 - Primeiro texto recebido do Gemini. ` +
+              `Desde chamada: ${Math.round(now - fetchStart)} ms | ` +
+              `Desde chegada: ${Math.round(now - trace.start)} ms`
+            );
+          }
 
           if (onText) {
             onText(part.text);
@@ -239,7 +280,21 @@ async function generateGemini(options) {
   }
 
   if (stream) {
-    for await (const data of readSSE(response.body)) {
+    let firstByteLogged = false;
+
+    for await (const data of readSSE(response.body, () => {
+      if (firstByteLogged) return;
+
+      firstByteLogged = true;
+
+      const now = performance.now();
+
+      console.log(
+        `${prefix} Primeiro dado SSE recebido. ` +
+        `Desde chamada: ${Math.round(now - fetchStart)} ms | ` +
+        `Desde chegada: ${Math.round(now - trace.start)} ms`
+      );
+    })) {
       processData(data);
     }
   } else {
@@ -263,10 +318,22 @@ function mapFinishReason(reason) {
 app.post(
   ['/v1/chat/completions', '/chat/completions'],
   async (req, res) => {
+    const trace = {
+      id: ++requestCounter,
+      start: performance.now()
+    };
+
+    const prefix = `[REQ ${trace.id}]`;
+
+    console.log(
+      `${prefix} T1 - Requisição recebida do Janitor.`
+    );
+
     const controller = new AbortController();
 
     res.on('close', () => {
       if (!res.writableEnded) {
+        console.log(`${prefix} Cliente desconectou. Abortando chamada.`);
         controller.abort();
       }
     });
@@ -323,8 +390,6 @@ app.post(
         maxOutputTokens
       };
 
-      // Flash: LOW.
-      // Flash-Lite: HIGH (nível máximo suportado).
       const normalizedModel = model.toLowerCase();
 
       if (normalizedModel.includes('flash-lite')) {
@@ -333,14 +398,14 @@ app.post(
         };
       } else if (normalizedModel.includes('flash')) {
         generationConfig.thinkingConfig = {
-          thinkingLevel: 'MINIMAL'
+          thinkingLevel: 'LOW'
         };
       }
 
       console.log(
-        `Modelo: ${model} | Thinking: ${
+        `${prefix} Modelo: ${model} | Thinking: ${
           generationConfig.thinkingConfig?.thinkingLevel || 'padrão'
-        }`
+        } | Streaming: ${isStream}`
       );
 
       if (isStream) {
@@ -362,6 +427,8 @@ app.post(
       let finalReason = null;
       let totalUsage = null;
 
+      let firstJanitorTextLogged = false;
+
       for (
         let attempt = 0;
         attempt <= MAX_CONTINUATIONS;
@@ -375,8 +442,24 @@ app.post(
           model,
           stream: isStream,
           signal: controller.signal,
+          trace,
+          attempt: attempt + 1,
+
           onText: isStream
-            ? text => sendChunk(res, text)
+            ? text => {
+                if (!firstJanitorTextLogged) {
+                  firstJanitorTextLogged = true;
+
+                  const now = performance.now();
+
+                  console.log(
+                    `${prefix} T5 - Primeiro texto enviado ao Janitor. ` +
+                    `Desde chegada: ${Math.round(now - trace.start)} ms`
+                  );
+                }
+
+                sendChunk(res, text);
+              }
             : null
         });
 
@@ -385,7 +468,7 @@ app.post(
         totalUsage = result.usageMetadata || totalUsage;
 
         console.log(
-          `Gemini: tentativa ${attempt + 1}, ` +
+          `${prefix} Gemini: tentativa ${attempt + 1}, ` +
           `motivo: ${finalReason || 'não informado'}, ` +
           `caracteres: ${result.text.length}`
         );
@@ -437,7 +520,10 @@ app.post(
         return;
       }
 
-      console.error('Erro no servidor Gemini:', error);
+      console.error(
+        `${prefix} Erro no servidor Gemini:`,
+        error
+      );
 
       if (res.headersSent) {
         if (!res.writableEnded) {
