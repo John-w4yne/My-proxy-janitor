@@ -392,20 +392,20 @@ app.post(
 
       const normalizedModel = model.toLowerCase();
 
+      // Flash-Lite: mantém HIGH.
+      // Flash: não envia thinkingConfig; usa o padrão dinâmico do modelo.
       if (normalizedModel.includes('flash-lite')) {
         generationConfig.thinkingConfig = {
           thinkingLevel: 'HIGH'
         };
-      } else if (normalizedModel.includes('flash')) {
-        generationConfig.thinkingConfig = {
-          thinkingLevel: 'LOW'
-        };
       }
 
+      const thinkingLevel =
+        generationConfig.thinkingConfig?.thinkingLevel || 'automático/padrão';
+
       console.log(
-        `${prefix} Modelo: ${model} | Thinking: ${
-          generationConfig.thinkingConfig?.thinkingLevel || 'padrão'
-        } | Streaming: ${isStream}`
+        `${prefix} Modelo: ${model} | Thinking: ${thinkingLevel} | ` +
+        `Streaming: ${isStream}`
       );
 
       if (isStream) {
