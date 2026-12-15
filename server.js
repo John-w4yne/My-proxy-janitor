@@ -333,7 +333,7 @@ app.post(
         };
       } else if (normalizedModel.includes('flash')) {
         generationConfig.thinkingConfig = {
-          thinkingLevel: 'LOW'
+          thinkingLevel: 'MINIMAL'
         };
       }
 
