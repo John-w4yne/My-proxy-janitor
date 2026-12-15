@@ -148,6 +148,31 @@ function sendChunk(res, text, finishReason = null) {
   res.write(`data: ${JSON.stringify(chunk)}\n\n`);
 }
 
+function logUsage(prefix, usage) {
+  if (!usage) {
+    console.log(`${prefix} Uso de tokens não informado.`);
+    return;
+  }
+
+  const input = usage.promptTokenCount ?? 0;
+  const cached = usage.cachedContentTokenCount ?? 0;
+  const thoughts = usage.thoughtsTokenCount ?? 0;
+  const output = usage.candidatesTokenCount ?? 0;
+
+  const percentage = input > 0
+    ? ((cached / input) * 100).toFixed(1)
+    : '0.0';
+
+  console.log(
+    `${prefix} Diagnóstico de tokens: ` +
+    `entrada=${input} | ` +
+    `cache=${cached} (${percentage}%) | ` +
+    `pensamento=${thoughts} | ` +
+    `saída=${output} | ` +
+    `total=${usage.totalTokenCount ?? 'N/D'}`
+  );
+}
+
 async function generateGemini(options) {
   const {
     contents,
@@ -302,6 +327,8 @@ async function generateGemini(options) {
     processData(data);
   }
 
+  logUsage(prefix, usageMetadata);
+
   return {
     text: fullText,
     finishReason,
@@ -378,7 +405,6 @@ app.post(
         .filter(Boolean)
         .join('\n\n');
 
-      // Diagnóstico do tamanho do prompt.
       const systemChars = systemInstruction.length;
 
       const conversationChars = contents.reduce(
@@ -412,8 +438,8 @@ app.post(
 
       const normalizedModel = model.toLowerCase();
 
-      // Flash-Lite: mantém HIGH.
-      // Flash: thinking automático, sem enviar thinkingConfig.
+      // Somente Flash-Lite recebe HIGH.
+      // Flash permanece no pensamento automático/padrão.
       if (normalizedModel.includes('flash-lite')) {
         generationConfig.thinkingConfig = {
           thinkingLevel: 'HIGH'
