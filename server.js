@@ -1,7 +1,6 @@
 const express = require('express');
 const cors = require('cors');
 const { performance } = require('node:perf_hooks');
-const crypto = require('crypto');
 
 const app = express();
 
@@ -11,13 +10,8 @@ app.use(express.json({ limit: '50mb' }));
 const DEFAULT_MODEL = 'gemini-flash-lite-latest';
 const DEFAULT_MAX_TOKENS = 65536;
 const MAX_CONTINUATIONS = 3;
-const CACHE_TTL_SECONDS = 3600; // 1 hora
-const MIN_CHARS_FOR_CACHE = 3000; // só cria cache se as instruções forem grandes
 
 let requestCounter = 0;
-
-// Armazena os caches em memória: model -> { name, expiresAt, hash }
-const cacheStore = new Map();
 
 app.get('/', (req, res) => {
   res.send('Proxy Gemini Ultra-Rápido Online!');
@@ -78,68 +72,6 @@ function buildContents(messages) {
   }
 
   return contents;
-}
-
-function hashText(text) {
-  return crypto.createHash('sha256').update(text).digest('hex');
-}
-
-async function getOrCreateCache(apiKey, model, systemInstruction) {
-  if (!systemInstruction || systemInstruction.length < MIN_CHARS_FOR_CACHE) {
-    return null;
-  }
-
-  const hash = hashText(systemInstruction);
-  const now = Date.now();
-  const existing = cacheStore.get(model);
-
-  // Se já existe um cache válido com o mesmo conteúdo, reutiliza
-  if (
-    existing &&
-    existing.hash === hash &&
-    existing.expiresAt > now + 60000 // ainda tem pelo menos 1 minuto
-  ) {
-    return existing.name;
-  }
-
-  // Cria um novo cache
-  const url = 'https://generativelanguage.googleapis.com/v1beta/cachedContents';
-
-  const body = {
-    model: `models/${model}`,
-    systemInstruction: {
-      parts: [{ text: systemInstruction }]
-    },
-    ttl: `${CACHE_TTL_SECONDS}s`
-  };
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
-    body: JSON.stringify(body)
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[CACHE] Falha ao criar cache: ${response.status} - ${errorText}`);
-    return null; // em caso de erro, segue sem cache
-  }
-
-  const data = await response.json();
-  const cacheName = data.name; // exemplo: "cachedContents/abc123"
-
-  cacheStore.set(model, {
-    name: cacheName,
-    hash,
-    expiresAt: now + (CACHE_TTL_SECONDS * 1000)
-  });
-
-  console.log(`[CACHE] Novo cache criado para o modelo ${model}: ${cacheName}`);
-
-  return cacheName;
 }
 
 async function* readSSE(stream, onFirstByte) {
@@ -234,7 +166,7 @@ function logUsage(prefix, usage) {
   console.log(
     `${prefix} Diagnóstico de tokens: ` +
     `entrada=${input} | ` +
-    `cache=\( {cached} ( \){percentage}%) | ` +
+    `cache=${cached} (${percentage}%) | ` +
     `pensamento=${thoughts} | ` +
     `saída=${output} | ` +
     `total=${usage.totalTokenCount ?? 'N/D'}`
@@ -245,7 +177,6 @@ async function generateGemini(options) {
   const {
     contents,
     systemInstruction,
-    cachedContent,
     generationConfig,
     apiKey,
     model,
@@ -261,7 +192,7 @@ async function generateGemini(options) {
     : 'generateContent';
 
   const url =
-    `https://generativelanguage.googleapis.com/v1beta/models/\( {encodeURIComponent(model)}: \){endpoint}`;
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${endpoint}`;
 
   const payload = {
     contents,
@@ -286,10 +217,7 @@ async function generateGemini(options) {
     ]
   };
 
-  // Se tiver cache válido, usa ele. Senão, manda o systemInstruction normal.
-  if (cachedContent) {
-    payload.cachedContent = cachedContent;
-  } else if (systemInstruction) {
+  if (systemInstruction) {
     payload.systemInstruction = {
       parts: [{ text: systemInstruction }]
     };
@@ -300,8 +228,7 @@ async function generateGemini(options) {
 
   console.log(
     `${prefix} T2 - Iniciando chamada ao Gemini. ` +
-    `Tempo desde chegada: ${Math.round(fetchStart - trace.start)} ms` +
-    (cachedContent ? ` | Usando cache: ${cachedContent}` : ' | Sem cache')
+    `Tempo desde chegada: ${Math.round(fetchStart - trace.start)} ms`
   );
 
   const response = await fetch(url, {
@@ -497,14 +424,6 @@ app.post(
         `total=${systemChars + conversationChars} caracteres`
       );
 
-      // Tenta obter ou criar cache das instruções
-      let cachedContent = null;
-      try {
-        cachedContent = await getOrCreateCache(apiKey, model, systemInstruction);
-      } catch (err) {
-        console.error(`${prefix} Erro ao gerenciar cache:`, err.message);
-      }
-
       const requestedTokens = Number(req.body.max_tokens);
 
       const maxOutputTokens =
@@ -564,7 +483,6 @@ app.post(
         const result = await generateGemini({
           contents,
           systemInstruction,
-          cachedContent,
           generationConfig,
           apiKey,
           model,
