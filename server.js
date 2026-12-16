@@ -252,6 +252,7 @@ async function generateGemini(options) {
 
   if (!response.ok) {
     const errorText = await response.text();
+
     throw new Error(
       `Gemini API ${response.status}: ${errorText}`
     );
@@ -269,7 +270,10 @@ async function generateGemini(options) {
       const parts = candidate.content?.parts || [];
 
       for (const part of parts) {
-        if (typeof part.text === 'string' && part.text.length > 0) {
+        if (
+          typeof part.text === 'string' &&
+          part.text.length > 0
+        ) {
           fullText += part.text;
 
           if (!firstTextLogged) {
@@ -360,7 +364,9 @@ app.post(
 
     res.on('close', () => {
       if (!res.writableEnded) {
-        console.log(`${prefix} Cliente desconectou. Abortando chamada.`);
+        console.log(
+          `${prefix} Cliente desconectou. Abortando chamada.`
+        );
         controller.abort();
       }
     });
@@ -438,16 +444,22 @@ app.post(
 
       const normalizedModel = model.toLowerCase();
 
-      // Somente Flash-Lite recebe HIGH.
-      // Flash permanece no pensamento automático/padrão.
+      // Flash Lite permanece em HIGH.
       if (normalizedModel.includes('flash-lite')) {
         generationConfig.thinkingConfig = {
           thinkingLevel: 'HIGH'
         };
       }
+      // Flash volta para LOW, como na configuração dos 42 segundos.
+      else if (normalizedModel.includes('flash')) {
+        generationConfig.thinkingConfig = {
+          thinkingLevel: 'LOW'
+        };
+      }
 
       const thinkingLevel =
-        generationConfig.thinkingConfig?.thinkingLevel || 'automático/padrão';
+        generationConfig.thinkingConfig?.thinkingLevel ||
+        'automático/padrão';
 
       console.log(
         `${prefix} Modelo: ${model} | Thinking: ${thinkingLevel} | ` +
